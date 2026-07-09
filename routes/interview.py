@@ -15,10 +15,13 @@ import re
 from models import get_db
 from models.recruit import Recruitment
 from models.interview import Interview, InterviewTimeSlot
+from models.venue import InterviewVenue
 from models.admin import Admin
 from models.user import User
 from misc.auth import get_current_admin
 from routes.admin import is_manager
+from misc.llm_scheduler import generate_schedule_via_llm, MODEL_PRESETS
+from misc.week_calendar import build_display_slot, calendar_weeks_after, format_relative_week_label, to_date
 
 router = APIRouter()
 
@@ -30,6 +33,7 @@ def get_interview_format_label(format_type: str) -> str:
         'many_to_many': '多对多'
     }
     return format_labels.get(format_type, '一对一')
+
 
 def parse_time_slots(time_slots_json: str) -> List[str]:
     try:
@@ -98,330 +102,70 @@ def calculate_slot_date(base_date: str, time_slot: str, week_offset: int = 0) ->
         return datetime.strptime(base_date, "%Y-%m-%d")
 
 
-def get_available_dates_for_slot(base_date: str, time_slot: str, num_weeks: int = 2) -> List[datetime]:
-    dates = []
-    for week in range(num_weeks):
-        date = calculate_slot_date(base_date, time_slot, week)
-        dates.append(date)
-    return dates
+def _persist_schedule_results(
+    db: Session,
+    schedule_results: List[Dict[str, Any]],
+    base_date: str,
+    interview_format: str = "one_to_one",
+) -> List[Interview]:
+    created_schedules = []
+    for schedule_info in schedule_results:
+        recruit = db.query(Recruitment).filter(Recruitment.uid == schedule_info['uid']).first()
+        current_stage = recruit.interview_status if recruit else "first_round"
 
+        existing_schedule = db.query(Interview).filter(
+            Interview.uid == schedule_info['uid'],
+            Interview.stage == current_stage,
+        ).first()
+        if existing_schedule:
+            print(f"Skipping existing schedule: {schedule_info['uid']} ({current_stage})")
+            continue
 
-def auto_schedule_algorithm(candidates: List[Recruitment], base_date: str, max_per_slot: int = 8) -> Dict[str, Any]:
-    if not candidates:
-        return {
-            'allocations': {},
-            'schedule_results': [],
-            'venue_assignments': {},
-            'unscheduled': [],
-            'time_slot_counts': {},
-            'time_slot_instances': {}
-        }
-    
-    try:
-        datetime.strptime(base_date, "%Y-%m-%d")
-    except ValueError:
-        raise ValueError(f"无效的基准日期格式: {base_date}")
-    
-    
-    time_slot_instances = {}  
-    time_slot_counts = defaultdict(int)  
-    
-    all_time_slots = set()
-    valid_candidates = []
-    
-    for candidate in candidates:
-        time_slots = parse_time_slots(candidate.interview_time_slots)
-        if time_slots: 
-            valid_candidates.append(candidate)
-            for slot in time_slots:
-                all_time_slots.add(slot)
-    
-    if not all_time_slots:
-        return {
-            'allocations': {},
-            'schedule_results': [],
-            'venue_assignments': {},
-            'unscheduled': valid_candidates,
-            'time_slot_counts': {},
-            'time_slot_instances': {}
-        }
-    
-    for slot in all_time_slots:
-        slot_instances = []
-        for week in range(2):  # 本周和下周
-            date = calculate_slot_date(base_date, slot, week)
-            slot_key = f"{slot}_week_{week}"
-            slot_instances.append({
-                'slot_key': slot_key,
-                'original_slot': slot,
-                'date': date,
-                'week': week,
-                'count': 0
-            })
-        time_slot_instances[slot] = slot_instances
-    
-    
-    allocations = defaultdict(list) 
-    candidate_to_slot = {} 
-    unscheduled = []
-    
-    candidates_with_preferences = []
-    for candidate in valid_candidates:
-        time_slots = parse_time_slots(candidate.interview_time_slots)
-        candidates_with_preferences.append({
-            'candidate': candidate,
-            'preferences': time_slots,
-            'preference_count': len(time_slots)
-        })
-    
-    candidates_with_preferences.sort(key=lambda x: x['preference_count'])
-    
-    for candidate_info in candidates_with_preferences:
-        candidate = candidate_info['candidate']
-        preferences = candidate_info['preferences']
-        
-        sorted_preferences = sorted(preferences, key=lambda slot: 
-            time_slot_instances[slot][0]['date'] if slot in time_slot_instances else datetime.max)
-        
-        
-        best_slot_instance = None
-        for slot in sorted_preferences:
-            if slot in time_slot_instances:
-                instance = time_slot_instances[slot][0]
-                if instance['count'] < 7:
-                    best_slot_instance = instance
-                    break
-                
-                instance = time_slot_instances[slot][1]
-                if instance['count'] < 7:
-                    best_slot_instance = instance
-                    break
-        
-        if best_slot_instance:
-            allocations[best_slot_instance['slot_key']].append(candidate)
-            best_slot_instance['count'] += 1
-            time_slot_counts[best_slot_instance['slot_key']] = best_slot_instance['count']
-            candidate_to_slot[candidate.uid] = best_slot_instance['slot_key']
-        else:
-            unscheduled.append(candidate)
-    
-    
-    def rebalance_overloaded_slots():
-        max_iterations = 200
-        iteration = 0
-        while True:
-            overloaded_slots = []
-            for slot_key, candidates_list in allocations.items():
-                if len(candidates_list) > 5:
-                    overloaded_slots.append(slot_key)
-            
-            if not overloaded_slots:
-                break
-                
-            changes_made = False
-            for slot_key in overloaded_slots:
-                
-                if slot_key not in allocations or len(allocations[slot_key]) <= 5:
-                    continue
-                    
-                candidates_list = allocations[slot_key].copy()
-                target_count = 5  # 目标人数
-                
-                for candidate in candidates_list:
-                    if slot_key not in allocations or len(allocations[slot_key]) <= target_count:
-                        break
-                    
-                    candidate_preferences = parse_time_slots(candidate.interview_time_slots)
-                    alternative_slot = None
-                    
-                    for pref_slot in candidate_preferences:
-                        if pref_slot in time_slot_instances:
-                            for week in range(2):
-                                instance = time_slot_instances[pref_slot][week]
-                                if (instance['slot_key'] != slot_key and 
-                                    instance['count'] < 5):
-                                    alternative_slot = instance
-                                    break
-                            if alternative_slot:
-                                break
-                    
-                    if alternative_slot:
-                        allocations[slot_key].remove(candidate)
-                        original_slot_name = slot_key.split('_week_')[0]
-                        original_week = int(slot_key.split('_week_')[1])
-                        time_slot_instances[original_slot_name][original_week]['count'] -= 1
-                        time_slot_counts[slot_key] -= 1
-                        
-                        allocations[alternative_slot['slot_key']].append(candidate)
-                        alternative_slot['count'] += 1
-                        time_slot_counts[alternative_slot['slot_key']] = alternative_slot['count']
-                        candidate_to_slot[candidate.uid] = alternative_slot['slot_key']
-                        
-                        changes_made = True
-                        break
-            iteration += 1
-            if not changes_made or iteration >= max_iterations - 1:
-                break
-    
-    rebalance_overloaded_slots()
-    
-    
-    def optimize_underloaded_slots():
-        max_iterations = 200
-        for iteration in range(max_iterations):
-            changes_made = False
-            
-            
-            underloaded_slots = []
-            for slot_key, candidates_list in allocations.items():
-                if len(candidates_list) < 4:
-                    underloaded_slots.append(slot_key)
-            
-            
-            for slot_key in underloaded_slots:
-                if slot_key not in allocations or len(allocations[slot_key]) >= 4:
-                    continue
-                    
-                candidates_list = allocations[slot_key].copy()
-                
-                for candidate in candidates_list:
-                    
-                    if slot_key not in allocations or len(allocations[slot_key]) >= 4:
-                        break
-                        
-                    candidate_preferences = parse_time_slots(candidate.interview_time_slots)
-                    
-                    
-                    alternative_slots = []
-                    for pref_slot in candidate_preferences:
-                        if pref_slot in time_slot_instances:
-                            for week in range(2):
-                                instance = time_slot_instances[pref_slot][week]
-                                if (instance['slot_key'] != slot_key and 
-                                    instance['count'] < 4):
-                                    alternative_slots.append(instance)
-                    
-                    if alternative_slots:
-                        best_alternative = max(alternative_slots, key=lambda x: x['count'])
-                        
-                        allocations[slot_key].remove(candidate)
-                        original_slot_name = slot_key.split('_week_')[0]
-                        original_week = int(slot_key.split('_week_')[1])
-                        time_slot_instances[original_slot_name][original_week]['count'] -= 1
-                        time_slot_counts[slot_key] -= 1
-                        
-                        allocations[best_alternative['slot_key']].append(candidate)
-                        best_alternative['count'] += 1
-                        time_slot_counts[best_alternative['slot_key']] = best_alternative['count']
-                        candidate_to_slot[candidate.uid] = best_alternative['slot_key']
-                        
-                        changes_made = True
-                        
-                        break
-            
-            if not changes_made:
-                break
-    
-    optimize_underloaded_slots()
-    
-    
-    def redistribute_underloaded_slots():
-        max_iterations = 100
-        for iteration in range(max_iterations):
-            changes_made = False
-            
-            
-            underloaded_slots = []
-            for slot_key, candidates_list in allocations.items():
-                if len(candidates_list) < 4:
-                    underloaded_slots.append(slot_key)
-            
-            
-            for slot_key in underloaded_slots:
-                if slot_key not in allocations or len(allocations[slot_key]) >= 4:
-                    continue
-                    
-                candidates_list = allocations[slot_key].copy()
-                
-                for candidate in candidates_list:
-                    
-                    if slot_key not in allocations or len(allocations[slot_key]) >= 4:
-                        break
-                        
-                    candidate_preferences = parse_time_slots(candidate.interview_time_slots)
-                    
-                    
-                    alternative_slots = []
-                    for pref_slot in candidate_preferences:
-                        if pref_slot in time_slot_instances:
-                            for week in range(2):
-                                instance = time_slot_instances[pref_slot][week]
-                                if (instance['slot_key'] != slot_key and 
-                                    instance['count'] <= 7 and instance['count'] >= 4):
-                                    alternative_slots.append(instance)
-                    
-                    if alternative_slots:
-                        best_alternative = min(alternative_slots, key=lambda x: x['count'])
-                        
-                        allocations[slot_key].remove(candidate)
-                        original_slot_name = slot_key.split('_week_')[0]
-                        original_week = int(slot_key.split('_week_')[1])
-                        time_slot_instances[original_slot_name][original_week]['count'] -= 1
-                        time_slot_counts[slot_key] -= 1
-                        
-                        allocations[best_alternative['slot_key']].append(candidate)
-                        best_alternative['count'] += 1
-                        time_slot_counts[best_alternative['slot_key']] = best_alternative['count']
-                        candidate_to_slot[candidate.uid] = best_alternative['slot_key']
-                        
-                        changes_made = True
-                        break
-            
-            if not changes_made:
-                break
-    
-    redistribute_underloaded_slots()
-    
-    
-    schedule_results = []
-    venue_assignments = {}
-    
-    for slot_key, candidates_list in allocations.items():
-        
-        
-        parts = slot_key.split('_week_')
-        original_slot = parts[0]
-        week_num = int(parts[1])
-        
-        interview_date = calculate_slot_date(base_date, original_slot, week_num)
-        
-        venue = "场地A"
-        venue_assignments[slot_key] = ["场地A"]
-        
-        for i, candidate in enumerate(candidates_list):
-            week_label = "本周" if week_num == 0 else "下周"
-            display_slot = f"{original_slot} ({week_label})"
-            
-            schedule_results.append({
-                'uid': candidate.uid,
-                'name': candidate.name,
-                'time_slot': slot_key,  
-                'display_slot': display_slot,
-                'interview_date': interview_date,
-                'venue': venue,
-                'candidate_index': i + 1,
-                'total_in_slot': len(candidates_list),
-                'week': week_num
-            })
-    
-    return {
-        'allocations': allocations,
-        'schedule_results': schedule_results,
-        'venue_assignments': venue_assignments,
-        'unscheduled': unscheduled,
-        'time_slot_counts': dict(time_slot_counts),
-        'time_slot_instances': time_slot_instances
-    }
+        slot_parts = schedule_info['time_slot'].split('_week_')
+        if len(slot_parts) != 2:
+            print(f"Error: Invalid time_slot format: {schedule_info['time_slot']}")
+            continue
+
+        original_slot = slot_parts[0]
+        week_num = int(slot_parts[1])
+        slot_name_parts = original_slot.split(' ')
+        if len(slot_name_parts) != 2:
+            print(f"Error: Invalid original_slot format: {original_slot}")
+            continue
+
+        day_name = slot_name_parts[0]
+        time_range = slot_name_parts[1]
+        time_parts = time_range.split('-')
+        if len(time_parts) != 2:
+            print(f"Error: Invalid time_range format: {time_range}")
+            continue
+
+        start_time, end_time = time_parts
+        time_slot = get_or_create_time_slot(db, original_slot, day_name, start_time, end_time, week_num)
+
+        new_schedule = Interview(
+            uid=schedule_info['uid'],
+            stage=current_stage,
+            interview_date=schedule_info['interview_date'],
+            interview_format=interview_format,
+            interview_duration=40,
+            location=schedule_info['venue'],
+            notes=f"大模型排班 - {schedule_info['time_slot']} - 第{schedule_info['candidate_index']}位",
+            status="scheduled",
+            notification_sent=False,
+            time_slot_id=time_slot.id,
+            is_pinned=False,
+        )
+
+        db.add(new_schedule)
+        created_schedules.append(new_schedule)
+        time_slot.current_count += 1
+
+        if recruit:
+            recruit.interview_status = current_stage
+            recruit.interview_completed = False
+
+    return created_schedules
 
 
 class InterviewSchedule(BaseModel):
@@ -434,6 +178,7 @@ class InterviewSchedule(BaseModel):
     notes: Optional[str] = None
     status: str = Field("scheduled", pattern="^(scheduled|completed|cancelled)$")
     notification_sent: bool = False
+    is_pinned: bool = True
 
 
 class InterviewScheduleUpdate(BaseModel):
@@ -444,6 +189,7 @@ class InterviewScheduleUpdate(BaseModel):
     notes: Optional[str] = None
     status: Optional[str] = Field(None, pattern="^(scheduled|completed|cancelled)$")
     notification_sent: Optional[bool] = None
+    is_pinned: Optional[bool] = None
 
 
 class InterviewScheduleResponse(BaseModel):
@@ -462,9 +208,14 @@ class InterviewScheduleResponse(BaseModel):
 
 
 class AutoScheduleRequest(BaseModel):
-    base_date: str  
-    max_candidates_per_slot: int = 8  # 每个时间段最多面试者数量
-    max_venues_per_slot: int = 2  # 每个时间段最多场地数量
+    base_date: str
+    max_candidates_per_slot: int = 8
+    interview_format: str = Field("one_to_one", pattern="^(one_to_one|one_to_many|many_to_many)$")
+    selected_venues: List[str] = Field(default_factory=list)
+    model_type: str = Field(..., description="模型类型: openai/deepseek/qwen/moonshot/zhipu/custom")
+    api_base_url: str = Field(default="", description="OpenAI 兼容 API Base URL")
+    api_key: str = Field(..., description="API Key")
+    model_name: str = Field(default="", description="模型名称，留空则使用预设默认值")
 
 
 class AutoScheduleResponse(BaseModel):
@@ -475,7 +226,70 @@ class AutoScheduleResponse(BaseModel):
     unscheduled_candidates: int
     schedule_details: List[Dict[str, Any]]
     venue_assignments: Dict[str, List[str]]
-    csv_file_path: Optional[str] = None  
+    csv_file_path: Optional[str] = None
+    llm_summary: Optional[str] = None
+    model_used: Optional[str] = None
+    created_count: int = 0
+    token_usage: Optional[Dict[str, int]] = None
+    format_recommendation: Optional[str] = None
+    format_conflict: Optional[Dict[str, Any]] = None
+    unscheduled_details: List[Dict[str, str]] = []
+    fallback_scheduled_count: int = 0
+
+
+class BatchRevokeScheduleRequest(BaseModel):
+    schedule_ids: List[int] = Field(default_factory=list)
+
+
+class VenueCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=100)
+    description: str = ""
+
+
+class VenueUpdateRequest(BaseModel):
+    name: Optional[str] = Field(None, min_length=1, max_length=100)
+    description: Optional[str] = None
+    is_active: Optional[bool] = None
+
+
+def _decrement_time_slot_count(db: Session, time_slot_id: Optional[int]) -> None:
+    if not time_slot_id:
+        return
+    time_slot = db.query(InterviewTimeSlot).filter(InterviewTimeSlot.id == time_slot_id).first()
+    if time_slot:
+        time_slot.current_count = max(0, (time_slot.current_count or 0) - 1)
+
+
+def _ensure_default_venues(db: Session) -> None:
+    rename_targets = ("紫金港A101", "紫金港 A101", "紫金港A 101")
+    for old_name in rename_targets:
+        venue = db.query(InterviewVenue).filter(InterviewVenue.name == old_name).first()
+        if venue:
+            venue.name = "紫金港 - 东A101"
+            venue.updated_at = datetime.utcnow()
+            updated_interviews = db.query(Interview).filter(Interview.location == old_name).all()
+            for interview in updated_interviews:
+                interview.location = "紫金港 - 东A101"
+            db.commit()
+
+    if db.query(InterviewVenue).count() == 0:
+        db.add(InterviewVenue(name="紫金港 - 东A101", description="默认面试场地"))
+        db.commit()
+
+
+@router.get("/llm-model-presets", tags=["interview"])
+def get_llm_model_presets():
+    return {
+        "presets": [
+            {
+                "id": key,
+                "label": value["label"],
+                "api_base_url": value["api_base_url"],
+                "default_model": value["default_model"],
+            }
+            for key, value in MODEL_PRESETS.items()
+        ]
+    }
 
 
 @router.post("/schedule", tags=["interview"])
@@ -516,155 +330,34 @@ def create_interview_schedule(
 def auto_schedule_interviews(
     request: AutoScheduleRequest,
     db: Session = Depends(get_db),
-    
 ):
     try:
-        
-        candidates = db.query(Recruitment).filter(
-            Recruitment.interview_time_slots.isnot(None),
-            Recruitment.interview_time_slots != "",
-            Recruitment.interview_status.in_(["first_round", "second_round"])  # 排班一面和二面的
-        ).all()
-        
-        print(f"Found {len(candidates)} candidates available for scheduling")
-        
-        if not candidates:
-            return AutoScheduleResponse(
-                success=False,
-                message="没有找到可排班的面试者",
-                total_candidates=0,
-                scheduled_candidates=0,
-                unscheduled_candidates=0,
-                schedule_details=[],
-                venue_assignments={}
-            )
-        
-        
-        algorithm_result = auto_schedule_algorithm(
-            candidates, 
-            request.base_date, 
-            request.max_candidates_per_slot
+        from misc.ai_schedule_service import execute_ai_schedule
+
+        result = execute_ai_schedule(
+            db,
+            base_date=request.base_date,
+            max_candidates_per_slot=request.max_candidates_per_slot,
+            interview_format=request.interview_format,
+            selected_venues=request.selected_venues,
+            model_type=request.model_type,
+            api_base_url=request.api_base_url,
+            api_key=request.api_key,
+            model_name=request.model_name,
+            calculate_slot_date_fn=calculate_slot_date,
+            persist_schedule_fn=_persist_schedule_results,
+            generate_csv_fn=generate_schedule_csv,
         )
-        print(algorithm_result['schedule_results'])
-        
-        print(f"Algorithm result: Successfully scheduled {len(algorithm_result['schedule_results'])} people, unscheduled {len(algorithm_result['unscheduled'])} people")
-        
-        
-        created_schedules = []
-        for schedule_info in algorithm_result['schedule_results']:
-            existing_schedule = db.query(Interview).filter(
-                Interview.uid == schedule_info['uid']
-            ).first()
-            
-            if existing_schedule:
-                print(f"Skipping existing schedule: {schedule_info['uid']}")
-                continue  # 跳过已存在的排班
-            
-            recruit = db.query(Recruitment).filter(Recruitment.uid == schedule_info['uid']).first()
-            current_stage = recruit.interview_status if recruit else "first_round"
-            
-            slot_parts = schedule_info['time_slot'].split('_week_')
-            
-            if len(slot_parts) != 2:
-                print(f"Error: Invalid time_slot format: {schedule_info['time_slot']}")
-                continue
-                
-            original_slot = slot_parts[0]  
-            week_num = int(slot_parts[1])  
-            
-            slot_name_parts = original_slot.split(' ')
-            if len(slot_name_parts) != 2:
-                print(f"Error: Invalid original_slot format: {original_slot}")
-                continue
-                
-            day_name = slot_name_parts[0]  # 如 "周一"
-            time_range = slot_name_parts[1]  
-            
-            time_parts = time_range.split('-')
-            if len(time_parts) != 2:
-                print(f"Error: Invalid time_range format: {time_range}")
-                continue
-                
-            start_time, end_time = time_parts
-            
-            time_slot = get_or_create_time_slot(db, original_slot, day_name, start_time, end_time, week_num)
-            
-            new_schedule = Interview(
-                uid=schedule_info['uid'],
-                stage=current_stage,  # 使用当前面试阶段
-                interview_date=schedule_info['interview_date'],
-                interview_format="one_to_one",  # 默认一对一面试
-                interview_duration=40,  
-                location=schedule_info['venue'],
-                notes=f"自动排班 - {schedule_info['time_slot']} - 第{schedule_info['candidate_index']}位",
-                status="scheduled",
-                notification_sent=False,
-                time_slot_id=time_slot.id  
-            )
-            
-            db.add(new_schedule)
-            created_schedules.append(new_schedule)
-            
-            time_slot.current_count += 1
-            
-            recruit = db.query(Recruitment).filter(Recruitment.uid == schedule_info['uid']).first()
-            if recruit:
-                recruit.interview_status = current_stage
-                recruit.interview_completed = False  # 设置为未完成状态
-        
-        
-        db.commit()
-        print(f"Successfully created {len(created_schedules)} interview schedule records")
-        
-        
-        total_candidates = len(candidates)
-        scheduled_candidates = len(algorithm_result['schedule_results'])
-        unscheduled_candidates = len(algorithm_result['unscheduled'])
-        
-        
-        schedule_details = []
-        for schedule_info in algorithm_result['schedule_results']:
-            schedule_details.append({
-                'uid': schedule_info['uid'],
-                'name': schedule_info['name'],
-                'time_slot': schedule_info['time_slot'],
-                'display_slot': schedule_info['display_slot'],
-                'interview_date': schedule_info['interview_date'].isoformat(),
-                'venue': schedule_info['venue'],
-                'position': f"{schedule_info['candidate_index']}/{schedule_info['total_in_slot']}",
-                'week': schedule_info['week']
-            })
-        
-        
-        time_slot_stats = []
-        for time_slot, count in algorithm_result['time_slot_counts'].items():
-            venues = algorithm_result['venue_assignments'].get(time_slot, [])
-            time_slot_stats.append({
-                'time_slot': time_slot,
-                'candidate_count': count,
-                'venues': venues
-            })
-        
-        
-        csv_file_path = generate_schedule_csv(algorithm_result['schedule_results'], request.base_date)
-        
-        return AutoScheduleResponse(
-            success=True,
-            message=f"自动排班完成！成功排班 {scheduled_candidates} 人，未排班 {unscheduled_candidates} 人",
-            total_candidates=total_candidates,
-            scheduled_candidates=scheduled_candidates,
-            unscheduled_candidates=unscheduled_candidates,
-            schedule_details=schedule_details,
-            venue_assignments=algorithm_result['venue_assignments'],
-            csv_file_path=csv_file_path
-        )
-        
+        return AutoScheduleResponse(**result)
+    except ValueError as e:
+        db.rollback()
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
     except Exception as e:
         db.rollback()
         print(f"Auto scheduling failed: {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Error occurred during auto scheduling: {e}"
+            detail=f"Error occurred during auto scheduling: {e}",
         )
 
 
@@ -780,6 +473,7 @@ def get_interview_schedules(
             "notes": schedule.notes,
             "status": schedule.status,
             "notification_sent": schedule.notification_sent,
+            "is_pinned": schedule.is_pinned,
             "created_at": schedule.created_at,
             "updated_at": schedule.updated_at
         })
@@ -840,6 +534,7 @@ def delete_interview_schedule(
         )
     
     try:
+        _decrement_time_slot_count(db, schedule.time_slot_id)
         db.delete(schedule)
         db.commit()
         
@@ -1079,54 +774,121 @@ def send_schedule_notification(
             detail=f"Error occurred when sending interview notification: {e}"
         )
 
-def generate_schedule_csv(schedule_results: List[Dict[str, Any]], base_date: str) -> str:
-    
+def generate_schedule_csv(
+    schedule_results: List[Dict[str, Any]],
+    base_date: str,
+    interview_format: str = "one_to_one",
+) -> str:
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter
+    from openpyxl.worksheet.table import Table, TableStyleInfo
+
     uploads_dir = "uploads"
     if not os.path.exists(uploads_dir):
         os.makedirs(uploads_dir)
-    
+
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    filename = f"interview_schedule_{timestamp}.csv"
+    filename = f"interview_schedule_{timestamp}.xlsx"
     file_path = os.path.join(uploads_dir, filename)
-    
-    
-    with open(file_path, 'w', newline='', encoding='utf-8-sig') as csvfile:
-        fieldnames = [
-            '序号', '学号', '姓名', '面试阶段', '面试日期', '面试时间', 
-            '时间段', '场地', '面试官', '面试时长(分钟)', '备注'
+
+    headers = [
+        '序号', '学号', '姓名', '面试阶段', '面试日期', '面试时间',
+        '时间段', '场地', '面试形式', '面试时长(分钟)', '备注',
+    ]
+
+    def _schedule_datetime(value):
+        if isinstance(value, datetime):
+            return value
+        try:
+            return datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+        except (TypeError, ValueError):
+            return datetime.min
+
+    sorted_results = sorted(
+        schedule_results,
+        key=lambda item: _schedule_datetime(item["interview_date"]),
+    )
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "面试排班表"
+    ws.append(headers)
+
+    header_fill = PatternFill("solid", fgColor="4472C4")
+    header_font = Font(bold=True, color="FFFFFF")
+    thin_border = Border(
+        left=Side(style="thin", color="BFBFBF"),
+        right=Side(style="thin", color="BFBFBF"),
+        top=Side(style="thin", color="BFBFBF"),
+        bottom=Side(style="thin", color="BFBFBF"),
+    )
+
+    for col_idx, title in enumerate(headers, start=1):
+        cell = ws.cell(row=1, column=col_idx, value=title)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+        cell.border = thin_border
+
+    for i, schedule in enumerate(sorted_results, 1):
+        interview_date = schedule['interview_date']
+        if isinstance(interview_date, datetime):
+            date_str = interview_date.strftime('%Y-%m-%d')
+            time_str = interview_date.strftime('%H:%M')
+        else:
+            try:
+                dt = datetime.fromisoformat(str(interview_date).replace('Z', '+00:00'))
+                date_str = dt.strftime('%Y-%m-%d')
+                time_str = dt.strftime('%H:%M')
+            except (TypeError, ValueError):
+                date_str = str(interview_date)
+                time_str = ""
+
+        row_values = [
+            i,
+            schedule['uid'],
+            schedule['name'],
+            '一面',
+            date_str,
+            time_str,
+            schedule['display_slot'],
+            schedule['venue'],
+            get_interview_format_label(interview_format),
+            40,
+            f"第{schedule['candidate_index']}位，共{schedule['total_in_slot']}人",
         ]
-        writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
-        
-        writer.writeheader()
-        
-        for i, schedule in enumerate(schedule_results, 1):
-            interview_date = schedule['interview_date']
-            if isinstance(interview_date, datetime):
-                date_str = interview_date.strftime('%Y-%m-%d')
-                time_str = interview_date.strftime('%H:%M')
-            else:
-                try:
-                    dt = datetime.fromisoformat(interview_date.replace('Z', '+00:00'))
-                    date_str = dt.strftime('%Y-%m-%d')
-                    time_str = dt.strftime('%H:%M')
-                except:
-                    date_str = str(interview_date)
-                    time_str = ""
-            
-            writer.writerow({
-                '序号': i,
-                '学号': schedule['uid'],
-                '姓名': schedule['name'],
-                '面试阶段': '简历筛选',  # 默认为简历筛选
-                '面试日期': date_str,
-                '面试时间': time_str,
-                '时间段': schedule['display_slot'],
-                '场地': schedule['venue'],
-                '面试官': '待分配',
-                '面试时长(分钟)': 40,
-                '备注': f"第{schedule['candidate_index']}位，共{schedule['total_in_slot']}人"
-            })
-    
+        ws.append(row_values)
+        row_idx = ws.max_row
+        for col_idx in range(1, len(headers) + 1):
+            cell = ws.cell(row=row_idx, column=col_idx)
+            cell.border = thin_border
+            cell.alignment = Alignment(vertical="center", wrap_text=True)
+            if col_idx in (1, 10):
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+
+    last_row = max(ws.max_row, 1)
+    last_col = get_column_letter(len(headers))
+    table_ref = f"A1:{last_col}{last_row}"
+    table = Table(displayName="InterviewScheduleTable", ref=table_ref)
+    table.tableStyleInfo = TableStyleInfo(
+        name="TableStyleMedium2",
+        showFirstColumn=False,
+        showLastColumn=False,
+        showRowStripes=True,
+        showColumnStripes=False,
+    )
+    ws.add_table(table)
+    ws.freeze_panes = "A2"
+
+    column_widths = {
+        'A': 8, 'B': 14, 'C': 12, 'D': 10, 'E': 14, 'F': 10,
+        'G': 28, 'H': 14, 'I': 12, 'J': 14, 'K': 28,
+    }
+    for col, width in column_widths.items():
+        ws.column_dimensions[col].width = width
+
+    wb.save(file_path)
     return file_path
 
 
@@ -1171,7 +933,7 @@ def get_interview_time_slots(
                     target_date = base_date_obj + timedelta(days=days_to_add)
                     date_str = target_date.strftime("%m/%d")
                     day_name = weekdays[target_day]
-                    week_label = '本周' if week == 0 else '下周'
+                    week_label = format_relative_week_label(base_date_obj, target_date)
                     
                     for time_range in day_config['times']:
                         slot_name = f"{day_name} {time_range}"
@@ -1238,6 +1000,124 @@ def get_interview_time_slots(
         )
 
 
+@router.post("/batch-revoke-schedule", tags=["interview"])
+def batch_revoke_schedule(
+    request: BatchRevokeScheduleRequest,
+    db: Session = Depends(get_db),
+):
+    if not request.schedule_ids:
+        raise HTTPException(status_code=400, detail="请选择要撤销的排班记录")
+
+    try:
+        revoked = 0
+        for schedule_id in request.schedule_ids:
+            schedule = db.query(Interview).filter(Interview.id == schedule_id).first()
+            if not schedule:
+                continue
+            _decrement_time_slot_count(db, schedule.time_slot_id)
+            db.delete(schedule)
+            revoked += 1
+        db.commit()
+        return {
+            "message": f"已撤销 {revoked} 条排班记录",
+            "revoked_count": revoked,
+        }
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"批量撤销排班失败: {e}",
+        )
+
+
+@router.get("/venues", tags=["interview"])
+def list_interview_venues(db: Session = Depends(get_db)):
+    _ensure_default_venues(db)
+    venues = db.query(InterviewVenue).order_by(InterviewVenue.id.asc()).all()
+    return {
+        "venues": [
+            {
+                "id": venue.id,
+                "name": venue.name,
+                "description": venue.description or "",
+                "is_active": venue.is_active,
+                "created_at": venue.created_at,
+                "updated_at": venue.updated_at,
+            }
+            for venue in venues
+        ]
+    }
+
+
+@router.post("/venues", tags=["interview"])
+def create_interview_venue(
+    request: VenueCreateRequest,
+    db: Session = Depends(get_db),
+):
+    name = request.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="场地名称不能为空")
+    exists = db.query(InterviewVenue).filter(InterviewVenue.name == name).first()
+    if exists:
+        raise HTTPException(status_code=400, detail="场地名称已存在")
+
+    venue = InterviewVenue(name=name, description=request.description.strip())
+    db.add(venue)
+    db.commit()
+    db.refresh(venue)
+    return {"message": "场地创建成功", "venue": venue}
+
+
+@router.put("/venues/{venue_id}", tags=["interview"])
+def update_interview_venue(
+    venue_id: int,
+    request: VenueUpdateRequest,
+    db: Session = Depends(get_db),
+):
+    venue = db.query(InterviewVenue).filter(InterviewVenue.id == venue_id).first()
+    if not venue:
+        raise HTTPException(status_code=404, detail="场地不存在")
+
+    if request.name is not None:
+        name = request.name.strip()
+        if not name:
+            raise HTTPException(status_code=400, detail="场地名称不能为空")
+        duplicate = db.query(InterviewVenue).filter(
+            InterviewVenue.name == name,
+            InterviewVenue.id != venue_id,
+        ).first()
+        if duplicate:
+            raise HTTPException(status_code=400, detail="场地名称已存在")
+        venue.name = name
+    if request.description is not None:
+        venue.description = request.description.strip()
+    if request.is_active is not None:
+        venue.is_active = request.is_active
+
+    venue.updated_at = datetime.utcnow()
+    db.commit()
+    db.refresh(venue)
+    return {"message": "场地更新成功", "venue": venue}
+
+
+@router.delete("/venues/{venue_id}", tags=["interview"])
+def delete_interview_venue(
+    venue_id: int,
+    db: Session = Depends(get_db),
+):
+    venue = db.query(InterviewVenue).filter(InterviewVenue.id == venue_id).first()
+    if not venue:
+        raise HTTPException(status_code=404, detail="场地不存在")
+
+    in_use = db.query(Interview).filter(Interview.location == venue.name).first()
+    if in_use:
+        raise HTTPException(status_code=400, detail="该场地已有排班记录，无法删除，可改为停用")
+
+    db.delete(venue)
+    db.commit()
+    return {"message": "场地删除成功"}
+
+
 @router.get("/download-schedule-csv/{filename}", tags=["interview"])
 def download_schedule_csv(
     filename: str,
@@ -1250,11 +1130,17 @@ def download_schedule_csv(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="File not found"
         )
+
+    lower_name = filename.lower()
+    if lower_name.endswith(".xlsx"):
+        media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    else:
+        media_type = "text/csv"
     
     return FileResponse(
         path=file_path,
         filename=filename,
-        media_type='text/csv',
+        media_type=media_type,
         headers={'Content-Disposition': f'attachment; filename="{filename}"'}
     )
 
@@ -1302,10 +1188,10 @@ def complete_interview(
             if matched_slot == base_time_slot:
                 interview_date = interview.interview_date
                 base_date = datetime.now().date()
-                days_diff = (interview_date.date() - base_date).days
-                interview_week = 1 if days_diff >= 7 else 0
+                interview_week = calendar_weeks_after(base_date, interview_date.date())
+                interview_week = 0 if interview_week < 0 else interview_week
                 
-                print(f"  Week check: days_diff={days_diff}, interview_week={interview_week}")
+                print(f"  Week check: interview_week={interview_week}, target_week={request.week}")
                 
                 if interview_week == request.week:
                     target_interviews.append(interview)

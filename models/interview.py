@@ -43,6 +43,7 @@ class Interview(Base):
     notes = Column(Text)  # 备注
     status = Column(String(20), default='scheduled')  # 排班状态: scheduled, completed, cancelled
     notification_sent = Column(Boolean, default=False)  # 是否已发送通知
+    is_pinned = Column(Boolean, default=False)  # 手动固定排班，AI 不会覆盖
     
     # 评分项目（1-10分）
     technical_skills = Column(Float)  # 技术能力

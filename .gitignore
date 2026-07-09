@@ -175,6 +175,8 @@ uploads/images/*
 test/*
 
 .env
+data/llm_config.json
+data/llm_usage_log.json
 .vscode/*
 .idea/*
 __pycache__/*
