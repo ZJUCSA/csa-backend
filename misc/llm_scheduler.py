@@ -89,20 +89,25 @@ def build_scheduling_prompt(
     max_candidates_per_slot: int,
     available_slots: List[str],
     available_venues: Optional[List[str]] = None,
+    existing_slot_counts: Optional[Dict[str, int]] = None,
+    per_slot_capacity: Optional[int] = None,
 ) -> str:
     venues = [v for v in (available_venues or []) if v] or ["场地A"]
     payload = {
         "base_date": base_date,
         "max_candidates_per_slot": max_candidates_per_slot,
+        "per_slot_capacity": per_slot_capacity or max_candidates_per_slot,
         "available_time_slots": available_slots,
         "available_venues": venues,
+        "existing_slot_usage": existing_slot_counts or {},
         "candidates": candidates,
         "rules": [
             "每位面试者只能安排在一个时间段",
             "必须优先安排在其 preferred_slots 中的时段",
             "week=0 表示 base_date 起该星期的第一次可选时段，week=1 表示再往后一周",
             "展示标签将按实际日历周自动显示为本周/下周/下下周",
-            "同一 time_slot + week 组合的人数不得超过 max_candidates_per_slot",
+            "existing_slot_usage 表示各时段已有排班人数，新方案不得使该时段总人数超过 per_slot_capacity",
+            "同一 time_slot + week 组合的新增人数不得超过剩余容量",
             f"venue 必须从 available_venues 中选择: {', '.join(venues)}",
             "尽量在不同场地之间均衡分配人数",
             "无法安排的面试者放入 unscheduled_uids",
@@ -195,13 +200,16 @@ def validate_and_build_schedule_results(
     max_candidates_per_slot: int,
     calculate_slot_date_fn,
     allowed_venues: Optional[List[str]] = None,
+    existing_slot_counts: Optional[Dict[str, int]] = None,
+    per_slot_capacity: Optional[int] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Any], Dict[str, int], Dict[str, List[str]]]:
     venues = [v for v in (allowed_venues or []) if v] or ["场地A"]
     schedules = llm_result.get("schedules") or []
     unscheduled_uids = set(llm_result.get("unscheduled_uids") or [])
+    capacity = per_slot_capacity or max_candidates_per_slot
 
     schedule_results: List[Dict[str, Any]] = []
-    slot_counts: Dict[str, int] = defaultdict(int)
+    slot_counts: Dict[str, int] = defaultdict(int, existing_slot_counts or {})
     slot_members: Dict[str, List[str]] = defaultdict(list)
     assigned_uids = set()
 
@@ -232,7 +240,7 @@ def validate_and_build_schedule_results(
             continue
 
         slot_key = f"{time_slot}_week_{week}"
-        if slot_counts[slot_key] >= max_candidates_per_slot:
+        if slot_counts[slot_key] >= capacity:
             unscheduled_uids.add(uid)
             continue
 
@@ -290,6 +298,8 @@ def generate_schedule_via_llm(
     calculate_slot_date_fn,
     available_slots: Optional[List[str]] = None,
     available_venues: Optional[List[str]] = None,
+    existing_slot_counts: Optional[Dict[str, int]] = None,
+    per_slot_capacity: Optional[int] = None,
 ) -> Dict[str, Any]:
     datetime.strptime(base_date, "%Y-%m-%d")
 
@@ -335,6 +345,8 @@ def generate_schedule_via_llm(
         max_candidates_per_slot=max_candidates_per_slot,
         available_slots=sorted(slot_set),
         available_venues=venues,
+        existing_slot_counts=existing_slot_counts,
+        per_slot_capacity=per_slot_capacity,
     )
 
     llm_text, token_usage = call_llm_chat_completion(
@@ -353,6 +365,8 @@ def generate_schedule_via_llm(
             max_candidates_per_slot=max_candidates_per_slot,
             calculate_slot_date_fn=calculate_slot_date_fn,
             allowed_venues=venues,
+            existing_slot_counts=existing_slot_counts,
+            per_slot_capacity=per_slot_capacity,
         )
     )
 

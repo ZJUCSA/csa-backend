@@ -13,7 +13,9 @@ from misc.schedule_conflict_analyzer import (
     analyze_interview_format_feasibility,
     build_unscheduled_details,
     fill_unscheduled_candidates,
+    get_effective_slot_capacity,
 )
+from misc.schedule_occupancy import collect_existing_slot_counts
 from models.recruit import Recruitment
 from models.interview import Interview
 
@@ -52,6 +54,11 @@ def execute_ai_schedule(
     generate_csv_fn: Callable[..., str],
 ) -> Dict[str, Any]:
     candidates = collect_pending_candidates(db)
+    existing_slot_counts = collect_existing_slot_counts(db, base_date)
+    venue_count = len([v for v in (selected_venues or []) if v]) or 1
+    per_slot_capacity = get_effective_slot_capacity(
+        interview_format, max_candidates_per_slot, venue_count
+    )
 
     if not candidates:
         return {
@@ -70,12 +77,12 @@ def execute_ai_schedule(
             "fallback_scheduled_count": 0,
         }
 
-    venue_count = len([v for v in (selected_venues or []) if v]) or 1
     format_analysis = analyze_interview_format_feasibility(
         candidates,
         interview_format=interview_format,
         max_candidates_per_slot=max_candidates_per_slot,
         venue_count=venue_count,
+        existing_slot_counts=existing_slot_counts,
     )
     if interview_format in ("one_to_one", "one_to_many") and format_analysis["suggest_many_to_many"]:
         return {
@@ -120,6 +127,8 @@ def execute_ai_schedule(
         model_name=model_name,
         calculate_slot_date_fn=calculate_slot_date_fn,
         available_venues=selected_venues,
+        existing_slot_counts=existing_slot_counts,
+        per_slot_capacity=per_slot_capacity,
     )
 
     schedule_results = llm_result["schedule_results"]
@@ -143,6 +152,7 @@ def execute_ai_schedule(
         venues=selected_venues or [],
         base_date=base_date,
         calculate_slot_date_fn=calculate_slot_date_fn,
+        existing_slot_counts=existing_slot_counts,
     )
     fallback_count = len(fallback_results)
     if fallback_results:
@@ -233,4 +243,6 @@ def execute_ai_schedule(
         "format_conflict": format_conflict,
         "unscheduled_details": build_unscheduled_details(unscheduled_candidates),
         "fallback_scheduled_count": fallback_count,
+        "existing_scheduled_count": sum(existing_slot_counts.values()),
+        "existing_slot_counts": existing_slot_counts,
     }

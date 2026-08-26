@@ -1317,24 +1317,34 @@ def preview_ai_schedule_candidates(
     interview_format: str = "one_to_one",
     max_candidates_per_slot: int = 8,
     venue_count: int = 1,
+    base_date: Optional[str] = None,
     db: Session = Depends(get_db),
     _: bool = Depends(login_required_operator),
 ):
+    from datetime import date
+
     from misc.ai_schedule_service import collect_pending_candidates
     from misc.schedule_conflict_analyzer import analyze_interview_format_feasibility
+    from misc.schedule_occupancy import collect_existing_slot_counts
 
     if interview_format not in ("one_to_one", "one_to_many", "many_to_many"):
         interview_format = "one_to_one"
 
+    resolved_base_date = base_date or date.today().isoformat()
     pending = collect_pending_candidates(db)
+    existing_slot_counts = collect_existing_slot_counts(db, resolved_base_date)
     format_analysis = analyze_interview_format_feasibility(
         pending,
         interview_format=interview_format,
         max_candidates_per_slot=max(1, max_candidates_per_slot),
         venue_count=max(1, venue_count),
+        existing_slot_counts=existing_slot_counts,
     )
     return {
         "pending_count": len(pending),
+        "base_date": resolved_base_date,
+        "existing_scheduled_count": sum(existing_slot_counts.values()),
+        "existing_slot_counts": existing_slot_counts,
         "candidates": [
             {
                 "uid": c.uid,

@@ -132,6 +132,7 @@ def _max_flow_assign_candidates(
 def _max_flow_assignable_count(
     candidate_options: Dict[str, List[SlotWeek]],
     slot_capacity: int,
+    existing_slot_counts: Optional[Dict[str, int]] = None,
 ) -> int:
     """用最大流计算在当前容量下最多能排多少人。"""
     if not candidate_options:
@@ -141,7 +142,11 @@ def _max_flow_assignable_count(
     if not slot_week_keys:
         return 0
 
-    slot_capacities = {key: slot_capacity for key in slot_week_keys}
+    slot_capacities: Dict[SlotWeek, int] = {}
+    for slot, week in slot_week_keys:
+        key = slot_week_key(slot, week)
+        used = (existing_slot_counts or {}).get(key, 0)
+        slot_capacities[(slot, week)] = max(0, slot_capacity - used)
     return len(_max_flow_assign_candidates(candidate_options, slot_capacities))
 
 
@@ -205,6 +210,7 @@ def analyze_interview_format_feasibility(
     interview_format: str,
     max_candidates_per_slot: int,
     venue_count: int,
+    existing_slot_counts: Optional[Dict[str, int]] = None,
 ) -> Dict[str, Any]:
     """分析当前面试形式能否为全部待排班同学生成可行方案。"""
     if interview_format == "many_to_many":
@@ -243,7 +249,9 @@ def analyze_interview_format_feasibility(
     slot_capacity = get_effective_slot_capacity(
         interview_format, max_candidates_per_slot, venue_count
     )
-    assignable = _max_flow_assignable_count(candidate_options, slot_capacity)
+    assignable = _max_flow_assignable_count(
+        candidate_options, slot_capacity, existing_slot_counts
+    )
     feasible = assignable >= total
     conflict_slots = _collect_conflict_slots(
         candidate_options, candidates_by_uid, slot_capacity
@@ -252,7 +260,9 @@ def analyze_interview_format_feasibility(
     many_capacity = get_effective_slot_capacity(
         "many_to_many", max_candidates_per_slot, venue_count
     )
-    many_assignable = _max_flow_assignable_count(candidate_options, many_capacity)
+    many_assignable = _max_flow_assignable_count(
+        candidate_options, many_capacity, existing_slot_counts
+    )
     many_to_many_feasible = many_assignable >= total
 
     format_label = {
@@ -286,6 +296,10 @@ def analyze_interview_format_feasibility(
             f"请增加勾选场地、提高每时段最大人数，或让同学补充更多可面试时间段。"
         )
 
+    existing_total = sum((existing_slot_counts or {}).values())
+    if existing_total > 0 and not message:
+        message = f"已有 {existing_total} 人排班，时段剩余容量已计入本次分析。"
+
     return {
         "feasible": feasible,
         "assignable_count": assignable,
@@ -298,6 +312,8 @@ def analyze_interview_format_feasibility(
         "format_recommendation": format_recommendation,
         "slot_capacity": slot_capacity,
         "interview_format": interview_format,
+        "existing_scheduled_count": existing_total,
+        "existing_slot_counts": existing_slot_counts or {},
     }
 
 
@@ -311,6 +327,7 @@ def fill_unscheduled_candidates(
     venues: List[str],
     base_date: str,
     calculate_slot_date_fn,
+    existing_slot_counts: Optional[Dict[str, int]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Any]]:
     """在大模型排班后，用确定性算法为剩余同学补排时段。"""
     resolved_venues = [v for v in venues if v] or ["场地A"]
@@ -320,7 +337,7 @@ def fill_unscheduled_candidates(
     candidates_by_uid = {candidate.uid: candidate for candidate in candidates}
     assigned_uids = {item["uid"] for item in schedule_results}
 
-    slot_counts: Dict[str, int] = defaultdict(int)
+    slot_counts: Dict[str, int] = defaultdict(int, existing_slot_counts or {})
     for item in schedule_results:
         slot_counts[item["time_slot"]] += 1
 
