@@ -188,7 +188,7 @@ def execute_ai_schedule(
             "interview_date": interview_date.isoformat() if isinstance(interview_date, datetime) else interview_date,
             "venue": item["venue"],
             "interview_format": interview_format,
-            "is_pinned": False,
+            "is_pinned": False,  # AI 排班；看板侧由 notes 前缀推断
             "position": f"{item['candidate_index']}/{item['total_in_slot']}",
             "week": item["week"],
         })

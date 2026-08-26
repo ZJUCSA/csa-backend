@@ -1261,6 +1261,7 @@ def get_schedule_board(
     _: bool = Depends(login_required_operator),
 ):
     from misc.ai_schedule_service import collect_pending_candidates
+    from misc.schedule_meta import schedule_is_pinned
     from routes.interview import get_interview_format_label
 
     pending = collect_pending_candidates(db)
@@ -1299,7 +1300,7 @@ def get_schedule_board(
             "location": schedule.location,
             "interview_format": schedule.interview_format,
             "interview_format_label": get_interview_format_label(schedule.interview_format),
-            "is_pinned": schedule.is_pinned,
+            "is_pinned": schedule_is_pinned(schedule.notes),
             "notification_sent": schedule.notification_sent,
         })
 

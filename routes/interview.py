@@ -15,12 +15,13 @@ import re
 from models import get_db
 from models.recruit import Recruitment
 from models.interview import Interview, InterviewTimeSlot
-from models.venue import InterviewVenue
 from models.admin import Admin
 from models.user import User
 from misc.auth import get_current_admin
 from routes.admin import is_manager
 from misc.llm_scheduler import generate_schedule_via_llm, MODEL_PRESETS
+from misc.schedule_meta import schedule_is_pinned
+from misc import venue_store
 from misc.week_calendar import build_display_slot, calendar_weeks_after, format_relative_week_label, to_date
 
 router = APIRouter()
@@ -154,7 +155,6 @@ def _persist_schedule_results(
             status="scheduled",
             notification_sent=False,
             time_slot_id=time_slot.id,
-            is_pinned=False,
         )
 
         db.add(new_schedule)
@@ -178,7 +178,6 @@ class InterviewSchedule(BaseModel):
     notes: Optional[str] = None
     status: str = Field("scheduled", pattern="^(scheduled|completed|cancelled)$")
     notification_sent: bool = False
-    is_pinned: bool = True
 
 
 class InterviewScheduleUpdate(BaseModel):
@@ -189,7 +188,6 @@ class InterviewScheduleUpdate(BaseModel):
     notes: Optional[str] = None
     status: Optional[str] = Field(None, pattern="^(scheduled|completed|cancelled)$")
     notification_sent: Optional[bool] = None
-    is_pinned: Optional[bool] = None
 
 
 class InterviewScheduleResponse(BaseModel):
@@ -258,23 +256,6 @@ def _decrement_time_slot_count(db: Session, time_slot_id: Optional[int]) -> None
     time_slot = db.query(InterviewTimeSlot).filter(InterviewTimeSlot.id == time_slot_id).first()
     if time_slot:
         time_slot.current_count = max(0, (time_slot.current_count or 0) - 1)
-
-
-def _ensure_default_venues(db: Session) -> None:
-    rename_targets = ("紫金港A101", "紫金港 A101", "紫金港A 101")
-    for old_name in rename_targets:
-        venue = db.query(InterviewVenue).filter(InterviewVenue.name == old_name).first()
-        if venue:
-            venue.name = "紫金港 - 东A101"
-            venue.updated_at = datetime.utcnow()
-            updated_interviews = db.query(Interview).filter(Interview.location == old_name).all()
-            for interview in updated_interviews:
-                interview.location = "紫金港 - 东A101"
-            db.commit()
-
-    if db.query(InterviewVenue).count() == 0:
-        db.add(InterviewVenue(name="紫金港 - 东A101", description="默认面试场地"))
-        db.commit()
 
 
 @router.get("/llm-model-presets", tags=["interview"])
@@ -473,7 +454,7 @@ def get_interview_schedules(
             "notes": schedule.notes,
             "status": schedule.status,
             "notification_sent": schedule.notification_sent,
-            "is_pinned": schedule.is_pinned,
+            "is_pinned": schedule_is_pinned(schedule.notes),
             "created_at": schedule.created_at,
             "updated_at": schedule.updated_at
         })
@@ -1031,72 +1012,35 @@ def batch_revoke_schedule(
 
 
 @router.get("/venues", tags=["interview"])
-def list_interview_venues(db: Session = Depends(get_db)):
-    _ensure_default_venues(db)
-    venues = db.query(InterviewVenue).order_by(InterviewVenue.id.asc()).all()
-    return {
-        "venues": [
-            {
-                "id": venue.id,
-                "name": venue.name,
-                "description": venue.description or "",
-                "is_active": venue.is_active,
-                "created_at": venue.created_at,
-                "updated_at": venue.updated_at,
-            }
-            for venue in venues
-        ]
-    }
+def list_interview_venues():
+    return {"venues": venue_store.list_venues()}
 
 
 @router.post("/venues", tags=["interview"])
-def create_interview_venue(
-    request: VenueCreateRequest,
-    db: Session = Depends(get_db),
-):
+def create_interview_venue(request: VenueCreateRequest):
     name = request.name.strip()
     if not name:
         raise HTTPException(status_code=400, detail="场地名称不能为空")
-    exists = db.query(InterviewVenue).filter(InterviewVenue.name == name).first()
-    if exists:
-        raise HTTPException(status_code=400, detail="场地名称已存在")
-
-    venue = InterviewVenue(name=name, description=request.description.strip())
-    db.add(venue)
-    db.commit()
-    db.refresh(venue)
+    try:
+        venue = venue_store.create_venue(name, request.description.strip())
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     return {"message": "场地创建成功", "venue": venue}
 
 
 @router.put("/venues/{venue_id}", tags=["interview"])
-def update_interview_venue(
-    venue_id: int,
-    request: VenueUpdateRequest,
-    db: Session = Depends(get_db),
-):
-    venue = db.query(InterviewVenue).filter(InterviewVenue.id == venue_id).first()
-    if not venue:
+def update_interview_venue(venue_id: int, request: VenueUpdateRequest):
+    try:
+        venue = venue_store.update_venue(
+            venue_id,
+            name=request.name,
+            description=request.description,
+            is_active=request.is_active,
+        )
+    except KeyError:
         raise HTTPException(status_code=404, detail="场地不存在")
-
-    if request.name is not None:
-        name = request.name.strip()
-        if not name:
-            raise HTTPException(status_code=400, detail="场地名称不能为空")
-        duplicate = db.query(InterviewVenue).filter(
-            InterviewVenue.name == name,
-            InterviewVenue.id != venue_id,
-        ).first()
-        if duplicate:
-            raise HTTPException(status_code=400, detail="场地名称已存在")
-        venue.name = name
-    if request.description is not None:
-        venue.description = request.description.strip()
-    if request.is_active is not None:
-        venue.is_active = request.is_active
-
-    venue.updated_at = datetime.utcnow()
-    db.commit()
-    db.refresh(venue)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     return {"message": "场地更新成功", "venue": venue}
 
 
@@ -1105,16 +1049,18 @@ def delete_interview_venue(
     venue_id: int,
     db: Session = Depends(get_db),
 ):
-    venue = db.query(InterviewVenue).filter(InterviewVenue.id == venue_id).first()
+    venue = venue_store.get_venue(venue_id)
     if not venue:
         raise HTTPException(status_code=404, detail="场地不存在")
 
-    in_use = db.query(Interview).filter(Interview.location == venue.name).first()
+    in_use = db.query(Interview).filter(Interview.location == venue["name"]).first()
     if in_use:
         raise HTTPException(status_code=400, detail="该场地已有排班记录，无法删除，可改为停用")
 
-    db.delete(venue)
-    db.commit()
+    try:
+        venue_store.delete_venue(venue_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="场地不存在")
     return {"message": "场地删除成功"}
 
 
