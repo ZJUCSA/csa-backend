@@ -54,9 +54,9 @@ class DingTalkConfig:
     """钉钉配置类"""
     
     def __init__(self):
-        self.appid = os.getenv('DINGTALK_APPID', 'ucxaccyfkmxl')
-        self.appkey = os.getenv('DINGTALK_APPKEY', 'qmz9gYg6vQ4TBgiG')
-        self.secret = os.getenv('DINGTALK_SECRET', '6595133c02dbf5227369')
+        self.appid = os.getenv('DINGTALK_APPID', '')
+        self.appkey = os.getenv('DINGTALK_APPKEY', '')
+        self.secret = os.getenv('DINGTALK_SECRET', '')
         
         self.enabled = os.getenv('DINGTALK_ENABLED', 'true').lower() == 'true'
     
