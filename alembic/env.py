@@ -5,9 +5,12 @@ from sqlalchemy import pool
 
 from alembic import context
 
+from config import get_config
+
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
 config = context.config
+config.set_main_option("sqlalchemy.url", get_config("DB_PATH").replace("%", "%%"))
 
 # Interpret the config file for Python logging.
 # This line sets up loggers basically.
@@ -39,6 +42,7 @@ from models.relation.user_roles import user_role_association
 from models.interview import Interview, InterviewTimeSlot
 from models.recruit import Recruitment, Evaluation
 from models.member import Member
+from models.teachers import TeacherMetaState, TeacherRecord
 
 target_metadata = Base.metadata
 

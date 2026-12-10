@@ -29,6 +29,7 @@ def init_app_routes(app: FastAPI):
     from routes.upload import router as upload_router
     from routes.images import router as images_router
     from routes.create import router as create_router
+    from routes.teachers import router as teachers_router
 
     app.include_router(
         news_router,
@@ -56,6 +57,12 @@ def init_app_routes(app: FastAPI):
         recruit_router,
         prefix="/api/recruit",
         tags=["recruit"],
+    )
+
+    app.include_router(
+        teachers_router,
+        prefix="/api/teachers",
+        tags=["teachers"],
     )
 
 
