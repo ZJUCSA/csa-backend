@@ -1181,3 +1181,232 @@ def export_recruits(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, 
             detail=f"Error occurred when exporting data: {str(e)}"
         )
+
+
+class RecruitAiScheduleRequest(BaseModel):
+    base_date: str
+    max_candidates_per_slot: int = 8
+    interview_format: str = Field("one_to_one", pattern="^(one_to_one|one_to_many|many_to_many)$")
+    selected_venues: List[str] = Field(default_factory=list)
+    model_type: str
+    api_base_url: str = ""
+    api_key: str = ""
+    model_name: str = ""
+    save_config: bool = True
+
+
+class RecruitLlmConfigRequest(BaseModel):
+    model_type: str
+    api_base_url: str
+    model_name: str
+    api_key: str = ""
+
+
+@router.get("/llm-model-presets", tags=["recruit"])
+def get_recruit_llm_model_presets():
+    from misc.llm_scheduler import MODEL_PRESETS
+
+    return {
+        "presets": [
+            {
+                "id": key,
+                "label": value["label"],
+                "api_base_url": value["api_base_url"],
+                "default_model": value["default_model"],
+            }
+            for key, value in MODEL_PRESETS.items()
+        ]
+    }
+
+
+@router.get("/llm-config", tags=["recruit"])
+def get_recruit_llm_config(
+    _: bool = Depends(login_required_operator),
+):
+    from misc.llm_config_store import public_llm_config
+
+    return {"config": public_llm_config()}
+
+
+@router.post("/llm-config", tags=["recruit"])
+def save_recruit_llm_config(
+    data: RecruitLlmConfigRequest,
+    _: bool = Depends(login_required_operator),
+):
+    from misc.llm_config_store import public_llm_config, save_llm_config
+
+    saved = save_llm_config(
+        model_type=data.model_type,
+        api_base_url=data.api_base_url,
+        model_name=data.model_name,
+        api_key=data.api_key or None,
+    )
+    return {"message": "AI 配置已保存", "config": saved}
+
+
+@router.get("/ai-schedule/token-usage", tags=["recruit"])
+def get_ai_schedule_token_usage(
+    limit: int = 30,
+    _: bool = Depends(login_required_operator),
+):
+    from misc.llm_usage_store import get_usage_history
+
+    records = get_usage_history(limit=limit)
+    return {"records": records}
+
+
+@router.get("/schedule-board", tags=["recruit"])
+def get_schedule_board(
+    db: Session = Depends(get_db),
+    _: bool = Depends(login_required_operator),
+):
+    from misc.ai_schedule_service import collect_pending_candidates
+    from misc.schedule_meta import schedule_is_pinned
+    from routes.interview import get_interview_format_label
+
+    pending = collect_pending_candidates(db)
+    pending_items = [
+        {
+            "uid": c.uid,
+            "name": c.name,
+            "major_name": c.major_name,
+            "grade": c.grade,
+            "interview_status": c.interview_status,
+        }
+        for c in pending
+    ]
+
+    scheduled_rows = (
+        db.query(Interview, Recruitment)
+        .join(Recruitment, Recruitment.uid == Interview.uid)
+        .filter(
+            Interview.stage.in_(["first_round", "second_round"]),
+            Interview.status == "scheduled",
+        )
+        .order_by(Interview.interview_date.asc())
+        .all()
+    )
+
+    scheduled_items = []
+    for schedule, recruit in scheduled_rows:
+        scheduled_items.append({
+            "schedule_id": schedule.id,
+            "uid": schedule.uid,
+            "name": recruit.name,
+            "major_name": recruit.major_name,
+            "grade": recruit.grade,
+            "stage": schedule.stage,
+            "interview_date": schedule.interview_date,
+            "location": schedule.location,
+            "interview_format": schedule.interview_format,
+            "interview_format_label": get_interview_format_label(schedule.interview_format),
+            "is_pinned": schedule_is_pinned(schedule.notes),
+            "notification_sent": schedule.notification_sent,
+        })
+
+    return {
+        "pending_count": len(pending_items),
+        "scheduled_count": len(scheduled_items),
+        "pending": pending_items,
+        "scheduled": scheduled_items,
+    }
+
+
+@router.get("/ai-schedule/preview", tags=["recruit"])
+def preview_ai_schedule_candidates(
+    interview_format: str = "one_to_one",
+    max_candidates_per_slot: int = 8,
+    venue_count: int = 1,
+    base_date: Optional[str] = None,
+    db: Session = Depends(get_db),
+    _: bool = Depends(login_required_operator),
+):
+    from datetime import date
+
+    from misc.ai_schedule_service import collect_pending_candidates
+    from misc.schedule_conflict_analyzer import analyze_interview_format_feasibility
+    from misc.schedule_occupancy import collect_existing_slot_counts
+
+    if interview_format not in ("one_to_one", "one_to_many", "many_to_many"):
+        interview_format = "one_to_one"
+
+    resolved_base_date = base_date or date.today().isoformat()
+    pending = collect_pending_candidates(db)
+    existing_slot_counts = collect_existing_slot_counts(db, resolved_base_date)
+    format_analysis = analyze_interview_format_feasibility(
+        pending,
+        interview_format=interview_format,
+        max_candidates_per_slot=max(1, max_candidates_per_slot),
+        venue_count=max(1, venue_count),
+        existing_slot_counts=existing_slot_counts,
+    )
+    return {
+        "pending_count": len(pending),
+        "base_date": resolved_base_date,
+        "existing_scheduled_count": sum(existing_slot_counts.values()),
+        "existing_slot_counts": existing_slot_counts,
+        "candidates": [
+            {
+                "uid": c.uid,
+                "name": c.name,
+                "major_name": c.major_name,
+                "grade": c.grade,
+                "interview_status": c.interview_status,
+            }
+            for c in pending
+        ],
+        "format_analysis": format_analysis,
+    }
+
+
+@router.post("/ai-schedule", tags=["recruit"])
+def recruit_ai_schedule(
+    request: RecruitAiScheduleRequest,
+    db: Session = Depends(get_db),
+    _: bool = Depends(login_required_operator),
+):
+    from misc.llm_config_store import load_llm_config, save_llm_config
+    from misc.ai_schedule_service import execute_ai_schedule
+    from routes.interview import (
+        AutoScheduleResponse,
+        calculate_slot_date,
+        generate_schedule_csv,
+        _persist_schedule_results,
+    )
+
+    api_key = request.api_key.strip()
+    if not api_key:
+        api_key = load_llm_config().get("api_key", "")
+    if not api_key:
+        raise HTTPException(status_code=400, detail="请填写 API Key 或先在配置中保存")
+
+    if request.save_config:
+        save_llm_config(
+            model_type=request.model_type,
+            api_base_url=request.api_base_url,
+            model_name=request.model_name,
+            api_key=api_key,
+        )
+
+    try:
+        result = execute_ai_schedule(
+            db,
+            base_date=request.base_date,
+            max_candidates_per_slot=request.max_candidates_per_slot,
+            interview_format=request.interview_format,
+            selected_venues=request.selected_venues,
+            model_type=request.model_type,
+            api_base_url=request.api_base_url,
+            api_key=api_key,
+            model_name=request.model_name,
+            calculate_slot_date_fn=calculate_slot_date,
+            persist_schedule_fn=_persist_schedule_results,
+            generate_csv_fn=generate_schedule_csv,
+        )
+        return AutoScheduleResponse(**result)
+    except ValueError as e:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"AI 排班失败: {e}")
